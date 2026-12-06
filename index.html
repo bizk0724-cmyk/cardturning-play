@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="めくって">
+<meta name="robots" content="noindex,nofollow">
+<title>めくってカード</title>
+<style>
+/* 合言葉の入口。鍵が外れたら、この中身はアプリ本体に置きかわる */
+html,body{height:100%;margin:0}
+body{background:#ffd23f;font:500 17px/1.5 "M PLUS Rounded 1c","Hiragino Maru Gothic ProN",system-ui,sans-serif;color:#2a1d05;
+-webkit-tap-highlight-color:transparent}
+#gate{min-height:100%;display:grid;place-items:center;padding:24px;box-sizing:border-box}
+#gate form{background:#fffdf6;border-radius:28px;padding:28px 24px;width:min(420px,100%);box-sizing:border-box;
+box-shadow:0 10px 0 rgba(0,0,0,.18);text-align:center}
+#gate h1{font-size:30px;line-height:1.15;margin:0 0 6px}
+#gate p{margin:0 0 18px;font-size:15px}
+#gate input[type=password],#gate input[type=text]{width:100%;box-sizing:border-box;font:inherit;font-size:20px;padding:12px 14px;
+border:3px solid #2b59c3;border-radius:16px;text-align:center;background:#fff;color:#2a1d05}
+#gate label{display:flex;gap:8px;align-items:center;justify-content:center;min-height:44px;font-size:15px;margin-top:6px}
+#gate label input{width:22px;height:22px;accent-color:#ff5d73}
+#gate button{margin-top:10px;width:100%;min-height:56px;border:0;border-radius:999px;background:#ff5d73;color:#fff;
+font:inherit;font-weight:800;font-size:21px;box-shadow:0 4px 0 rgba(0,0,0,.18)}
+#gate button:disabled{opacity:.6}
+#msg{min-height:1.5em;margin-top:12px;font-weight:800;color:#c0283c}
+#bar{height:8px;border-radius:8px;background:#f1e3a6;overflow:hidden;margin-top:12px;display:none}
+#bar i{display:block;height:100%;width:0;background:#2b59c3;transition:width .2s}
+@media(prefers-color-scheme:dark){body{background:#1b2440}}
+</style>
+</head>
+<body>
+<div id="gate">
+  <form id="f" autocomplete="off">
+    <h1>めくってカード</h1>
+    <p>あいことば を いれてね</p>
+    <input id="pw" type="password" inputmode="text" autocapitalize="off" spellcheck="false" aria-label="あいことば">
+    <label><input id="show" type="checkbox"> もじを みせる</label>
+    <label><input id="keep" type="checkbox" checked> この たんまつで おぼえる</label>
+    <button id="go">ひらく</button>
+    <div id="bar"><i></i></div>
+    <div id="msg" role="status"></div>
+  </form>
+</div>
+<script>
+{
+const VERSION = '65596e76e7df';             // ビルドのたびに変わる（キャッシュ対策）
+const ITER = 600000;                      // 合言葉から鍵を作る回数（総当たりを遅くする）
+const KEY_STORE = 'mekutte-play-key';
+const $ = s => document.querySelector(s);
+const msg = t => $('#msg').textContent = t;
+const b64 = u8 => btoa(String.fromCharCode(...u8));
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+// 入力のゆれを吸収：全角/半角をそろえ、空白・「・」「、」などを取りのぞく
+const norm = s => s.normalize('NFKC').replace(/[\s・、。,.\-_／/]/g, '');
+
+let blob = null;
+async function getData(){
+  if(blob) return blob;
+  const r = await fetch('data.bin?v=' + VERSION);
+  if(!r.ok) throw new Error('data');
+  const total = +r.headers.get('content-length') || 0, reader = r.body && r.body.getReader();
+  if(!reader || !total){ blob = new Uint8Array(await r.arrayBuffer()); return blob; }
+  $('#bar').style.display = 'block';
+  const parts = []; let got = 0;
+  for(;;){ const {done, value} = await reader.read(); if(done) break; parts.push(value); got += value.length;
+    $('#bar i').style.width = Math.min(100, got/total*100) + '%'; }
+  blob = new Uint8Array(got); let o = 0; for(const p of parts){ blob.set(p, o); o += p.length; }
+  return blob;
+}
+async function deriveRaw(pw, salt){
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(norm(pw)), 'PBKDF2', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2', hash:'SHA-256', salt, iterations:ITER}, base, 256));
+}
+async function open(raw){
+  const d = await getData();
+  if(String.fromCharCode(...d.slice(0,4)) !== 'MKT1') throw new Error('data');
+  const iv = d.slice(20, 32), body = d.slice(32);
+  const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM', iv}, key, body));   // 合言葉ちがい → ここで失敗
+  const hlen = new DataView(plain.buffer).getUint32(0);
+  const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + hlen)));
+  const start = 4 + hlen, assets = {}; let html = '';
+  for(const f of head.files){
+    const bytes = plain.slice(start + f.o, start + f.o + f.n);
+    if(f.p === 'index.html') html = new TextDecoder().decode(bytes);
+    else assets[f.p] = URL.createObjectURL(new Blob([bytes], {type:f.t}));
+  }
+  return {html, assets};
+}
+function run({html, assets}){
+  window.MEKUTTE_ASSETS = assets;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  document.head.querySelectorAll('style').forEach(s => s.remove());
+  for(const n of doc.head.children){
+    if(n.tagName === 'STYLE' || (n.tagName === 'LINK' && /stylesheet|preconnect/.test(n.rel))) document.head.appendChild(n.cloneNode(true));
+  }
+  const scripts = [...doc.body.querySelectorAll('script')]; scripts.forEach(s => s.remove());
+  document.body.innerHTML = doc.body.innerHTML;
+  for(const s of scripts){ const e = document.createElement('script'); e.textContent = s.textContent; document.body.appendChild(e); }
+}
+function salt(){ return getData().then(d => d.slice(4, 20)); }
+
+async function tryStored(){
+  try{
+    const st = JSON.parse(localStorage.getItem(KEY_STORE) || 'null');
+    if(!st) return false;
+    const s = await salt();
+    if(st.salt !== b64(s)) return false;            // 合言葉が変わった
+    run(await open(unb64(st.key))); return true;
+  }catch(e){ try{ localStorage.removeItem(KEY_STORE); }catch(_){} return false; }
+}
+
+$('#show').addEventListener('change', e => $('#pw').type = e.target.checked ? 'text' : 'password');
+$('#f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const pw = $('#pw').value; if(!norm(pw)){ msg('あいことば を いれてね'); return; }
+  $('#go').disabled = true; msg('あけています…');
+  try{
+    const s = await salt(), raw = await deriveRaw(pw, s), app = await open(raw);
+    if($('#keep').checked){ try{ localStorage.setItem(KEY_STORE, JSON.stringify({salt:b64(s), key:b64(raw)})); }catch(_){} }
+    run(app);
+  }catch(err){
+    $('#go').disabled = false;
+    msg(err && err.message === 'data' ? 'よみこめませんでした。つうしんを たしかめてね' : 'あいことば が ちがうみたい');
+  }
+});
+tryStored().then(ok => { if(!ok) $('#pw').focus(); });
+}
+</script>
+</body>
+</html>
